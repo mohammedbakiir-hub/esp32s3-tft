@@ -6,10 +6,11 @@
 #include <Update.h>
 #include <time.h>
 #include <math.h>
+#include "driver/i2s.h"
 
 // ============================================================
 // MB.project | PERSONAL DEVICE CORE
-// ESP32-S3 + ST7735 | Wi-Fi service | Firmware OTA | Time module
+// ESP32-S3 + ST7735 + MAX98357A | Wi-Fi | OTA | Time | Audio UI
 // ============================================================
 
 // ------------------------- USER CONFIG ------------------------
@@ -33,6 +34,13 @@ const int DAYLIGHT_OFFSET_SEC = 0;
 #define TFT_MOSI  11
 #define TFT_SCLK  12
 
+// --------------------------- AUDIO PINS (I2S) ----------------
+#define I2S_LRC   4
+#define I2S_BCLK  5
+#define I2S_DIN   6
+#define I2S_PORT  I2S_NUM_0
+constexpr int SAMPLE_RATE = 16000;
+
 Adafruit_ST7735 tft(TFT_CS, TFT_DC, TFT_MOSI, TFT_SCLK, TFT_RST);
 WebServer server(80);
 
@@ -40,8 +48,8 @@ WebServer server(80);
 constexpr int SCREEN_W = 128;
 constexpr int SCREEN_H = 160;
 constexpr int CLK_CX = 64;
-constexpr int CLK_CY = 74;
-constexpr int CLK_R  = 45;
+constexpr int CLK_CY = 68;
+constexpr int CLK_R  = 40;
 
 GFXcanvas16 faceCanvas(SCREEN_W, SCREEN_H);
 
@@ -85,6 +93,11 @@ bool otaUploadFinished = false;
 bool otaUploadFailed = false;
 bool serviceScreenActive = false;
 
+// Audio & UI state
+bool alarmBannerActive = false;
+unsigned long alarmBannerUntilMs = 0;
+char alarmLabel[22] = "";
+
 // ============================================================
 // WEB CONSOLE
 // ============================================================
@@ -112,21 +125,6 @@ const char* consoleHtml = R"rawliteral(
         radial-gradient(ellipse at 48% 5%,rgba(113,167,139,.17),transparent 38%),
         radial-gradient(ellipse at 88% 75%,rgba(49,112,105,.16),transparent 40%),
         linear-gradient(155deg,#071119 0%,#0b2025 54%,#08151b 100%);
-    }
-    body:before,body:after{content:"";position:fixed;pointer-events:none;z-index:-1}
-    body:before{
-      width:115vw;height:75vh;left:-8vw;bottom:-34vh;border-radius:48% 52% 0 0;
-      background:radial-gradient(ellipse at 50% 0%,rgba(112,163,124,.16),transparent 68%);
-      filter:blur(22px);animation:slow-drift 24s ease-in-out infinite alternate;
-    }
-    body:after{
-      inset:0;opacity:.32;
-      background-image:radial-gradient(1px 1px at 12% 22%,#d5e6c8 98%,transparent),
-        radial-gradient(1px 1px at 79% 17%,#d5e6c8 98%,transparent),
-        radial-gradient(1.5px 1.5px at 68% 62%,#b8dfc9 98%,transparent),
-        radial-gradient(1px 1px at 25% 76%,#d5e6c8 98%,transparent),
-        radial-gradient(1px 1px at 91% 83%,#d5e6c8 98%,transparent);
-      animation:soft-glimmer 9s ease-in-out infinite alternate;
     }
     .shell{width:min(100%,470px);position:relative}
     .brand{display:flex;align-items:center;gap:12px;margin:0 2px 28px}
@@ -321,6 +319,107 @@ const char* consoleHtml = R"rawliteral(
 )rawliteral";
 
 // ============================================================
+// I2S AUDIO MODULE (MAX98357A)
+// ============================================================
+void setupAudioI2S() {
+  i2s_config_t cfg = {};
+  cfg.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX);
+  cfg.sample_rate = SAMPLE_RATE;
+  cfg.bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT;
+  cfg.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT;
+  cfg.communication_format = I2S_COMM_FORMAT_STAND_I2S;
+  cfg.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
+  cfg.dma_buf_count = 6;
+  cfg.dma_buf_len = 256;
+  cfg.use_apll = false;
+  cfg.tx_desc_auto_clear = true;
+
+  i2s_pin_config_t pins = {};
+  pins.bck_io_num = I2S_BCLK;
+  pins.ws_io_num = I2S_LRC;
+  pins.data_out_io_num = I2S_DIN;
+  pins.data_in_io_num = I2S_PIN_NO_CHANGE;
+
+  i2s_driver_install(I2S_PORT, &cfg, 0, nullptr);
+  i2s_set_pin(I2S_PORT, &pins);
+  i2s_zero_dma_buffer(I2S_PORT);
+}
+
+void writeToneSamples(int freqHz, int durationMs, float amplitude) {
+  const int totalSamples = (SAMPLE_RATE * durationMs) / 1000;
+  constexpr int chunkSize = 128;
+  int16_t buf[chunkSize];
+  float phase = 0.0f;
+  const float step = (2.0f * PI * freqHz) / SAMPLE_RATE;
+
+  int sent = 0;
+  while (sent < totalSamples) {
+    const int n = min(chunkSize, totalSamples - sent);
+    for (int i = 0; i < n; ++i) {
+      const float env = sinf(PI * (float)(sent + i) / (float)max(1, totalSamples));
+      buf[i] = (int16_t)(sinf(phase) * amplitude * env);
+      phase += step;
+      if (phase >= 2.0f * PI) phase -= 2.0f * PI;
+    }
+    size_t written = 0;
+    i2s_write(I2S_PORT, buf, n * sizeof(int16_t), &written, portMAX_DELAY);
+    sent += n;
+  }
+}
+
+void drawAudioMeterBar(int levelPct, uint16_t barColor, const char* rightLabel) {
+  tft.fillRect(8, 114, 112, 11, COL_BG);
+  const int clamped = constrain(levelPct, 0, 100);
+  const int barW = (76 * clamped) / 100;
+  tft.drawRect(8, 116, 78, 7, COL_GOLD_DIM);
+  if (barW > 1) {
+    tft.fillRect(9, 117, barW, 5, barColor);
+  }
+  tft.setTextWrap(false);
+  tft.setTextSize(1);
+  tft.setTextColor(barColor);
+  tft.setCursor(90, 116);
+  tft.print(rightLabel);
+}
+
+void playSecondTickAndShow(int secVal) {
+  if (serviceScreenActive) return;
+
+  char secTag[8];
+  snprintf(secTag, sizeof(secTag), "S:%02d", secVal);
+  drawAudioMeterBar(35, COL_GREEN, secTag);
+  writeToneSamples(1200, 22, 2200.0f);
+  i2s_zero_dma_buffer(I2S_PORT);
+  drawAudioMeterBar(0, COL_MUTED, secTag);
+}
+
+void playMinuteAlarmAndShow(int hour24, int minuteVal) {
+  if (serviceScreenActive) return;
+
+  snprintf(alarmLabel, sizeof(alarmLabel), "ALARM %02d:%02d", hour24, minuteVal);
+  alarmBannerActive = true;
+  alarmBannerUntilMs = millis() + 2500UL;
+
+  tft.fillRect(0, 125, SCREEN_W, SCREEN_H - 125, COL_BG);
+  tft.setTextWrap(false);
+  tft.setTextSize(1);
+  tft.setTextColor(COL_CORAL);
+  tft.setCursor(16, 130);
+  tft.print(alarmLabel);
+
+  const int freqs[] = {1046, 1318, 1568};
+  for (int i = 0; i < 3; ++i) {
+    server.handleClient();
+    drawAudioMeterBar(95, COL_CORAL, "ALRM");
+    writeToneSamples(freqs[i], 110, 6500.0f);
+    i2s_zero_dma_buffer(I2S_PORT);
+    drawAudioMeterBar(20, COL_CORAL, "ALRM");
+    delay(45);
+  }
+  drawAudioMeterBar(0, COL_GOLD, "ALRM");
+}
+
+// ============================================================
 // DISPLAY MODULE
 // ============================================================
 void drawStaticScene() {
@@ -337,13 +436,13 @@ void drawStaticScene() {
   faceCanvas.fillCircle(CLK_CX, CLK_CY, CLK_R, COL_FACE);
   faceCanvas.drawCircle(CLK_CX, CLK_CY, CLK_R - 1, COL_GOLD);
   faceCanvas.drawCircle(CLK_CX, CLK_CY, CLK_R - 3, COL_FACE_HI);
-  faceCanvas.drawCircle(CLK_CX, CLK_CY, 25, COL_GOLD_DIM);
+  faceCanvas.drawCircle(CLK_CX, CLK_CY, 22, COL_GOLD_DIM);
 
   for (int i = 0; i < 60; ++i) {
     const float rad = (i * 6.0f - 90.0f) * (PI / 180.0f);
     const bool major = (i % 5 == 0);
-    const int outerR = CLK_R - 5;
-    const int innerR = major ? (CLK_R - 12) : (CLK_R - 8);
+    const int outerR = CLK_R - 4;
+    const int innerR = major ? (CLK_R - 10) : (CLK_R - 7);
     const int x1 = CLK_CX + (int)lroundf(cosf(rad) * innerR);
     const int y1 = CLK_CY + (int)lroundf(sinf(rad) * innerR);
     const int x2 = CLK_CX + (int)lroundf(cosf(rad) * outerR);
@@ -353,10 +452,10 @@ void drawStaticScene() {
 
   faceCanvas.setTextSize(1);
   faceCanvas.setTextColor(COL_GOLD);
-  faceCanvas.setCursor(58, 43); faceCanvas.print("12");
-  faceCanvas.setCursor(92, 70); faceCanvas.print("3");
-  faceCanvas.setCursor(61, 99); faceCanvas.print("6");
-  faceCanvas.setCursor(31, 70); faceCanvas.print("9");
+  faceCanvas.setCursor(58, 39); faceCanvas.print("12");
+  faceCanvas.setCursor(88, 65); faceCanvas.print("3");
+  faceCanvas.setCursor(61, 91); faceCanvas.print("6");
+  faceCanvas.setCursor(35, 65); faceCanvas.print("9");
 
   faceCanvas.drawFastHLine(18, 126, SCREEN_W - 36, COL_GOLD_DIM);
 }
@@ -399,14 +498,11 @@ void plotHand(float angleDeg, int length, uint16_t color, uint8_t thickness, boo
       const int px = x + ox * offset;
       const int py = y + oy * offset;
       if (px < 0 || px >= SCREEN_W || py < 0 || py >= SCREEN_H) continue;
-
-      if (restore) {
-        tft.drawPixel(px, py, faceCanvas.getPixel(px, py));
-      } else {
-        tft.drawPixel(px, py, color);
+      if (py < 113) {
+        if (restore) tft.drawPixel(px, py, faceCanvas.getPixel(px, py));
+        else tft.drawPixel(px, py, color);
       }
     }
-
     if (x == xEnd && y == yEnd) break;
     const int twiceErr = 2 * err;
     if (twiceErr >= dy) { err += dy; x += sx; }
@@ -426,14 +522,14 @@ void renderHands(int hour24, int minute, int second) {
   const float secondAngle = second * 6.0f;
 
   if (handsDrawn) {
-    plotHand(prevHourAngle,   CLK_R - 23, COL_GOLD,  3, true);
-    plotHand(prevMinuteAngle, CLK_R - 14, COL_IVORY, 3, true);
-    plotHand(prevSecondAngle, CLK_R - 7,  COL_CORAL, 1, true);
+    plotHand(prevHourAngle,   CLK_R - 20, COL_GOLD,  3, true);
+    plotHand(prevMinuteAngle, CLK_R - 12, COL_IVORY, 3, true);
+    plotHand(prevSecondAngle, CLK_R - 6,  COL_CORAL, 1, true);
   }
 
-  plotHand(hourAngle,   CLK_R - 23, COL_GOLD,  3, false);
-  plotHand(minuteAngle, CLK_R - 14, COL_IVORY, 3, false);
-  plotHand(secondAngle, CLK_R - 7,  COL_CORAL, 1, false);
+  plotHand(hourAngle,   CLK_R - 20, COL_GOLD,  3, false);
+  plotHand(minuteAngle, CLK_R - 12, COL_IVORY, 3, false);
+  plotHand(secondAngle, CLK_R - 6,  COL_CORAL, 1, false);
   drawHandHub();
 
   prevHourAngle = hourAngle;
@@ -453,58 +549,63 @@ const char* monthNameShort(int month) {
 }
 
 void renderFooter(const struct tm& t, bool forceRedraw) {
+  if (alarmBannerActive) return;
+
   const bool timeChanged = forceRedraw || t.tm_hour != prevHour24 || t.tm_min != prevMin;
   const bool dateChanged = forceRedraw || t.tm_mday != prevDay ||
                            t.tm_mon != prevMonth || (t.tm_year + 1900) != prevYear;
 
   if (timeChanged) {
-    tft.fillRect(24, 130, 82, 18, COL_BG);
+    tft.fillRect(24, 128, 82, 17, COL_BG);
     char timeText[6];
     snprintf(timeText, sizeof(timeText), "%02d:%02d", t.tm_hour, t.tm_min);
     tft.setTextSize(2);
     tft.setTextColor(COL_IVORY);
-    tft.setCursor(31, 131);
+    tft.setCursor(31, 129);
     tft.print(timeText);
 
     tft.setTextSize(1);
     tft.setTextColor(COL_GOLD);
-    tft.setCursor(94, 137);
+    tft.setCursor(94, 134);
     tft.print("WIB");
   }
 
   if (dateChanged) {
-    tft.fillRect(7, 150, 114, 10, COL_BG);
+    tft.fillRect(7, 148, 114, 11, COL_BG);
     char dateText[24];
     snprintf(dateText, sizeof(dateText), "%s %02d %s %04d",
              dayNameShort(t.tm_wday), t.tm_mday,
              monthNameShort(t.tm_mon), t.tm_year + 1900);
     tft.setTextSize(1);
     tft.setTextColor(COL_MUTED);
-    tft.setCursor(8, 151);
+    tft.setCursor(8, 149);
     tft.print(dateText);
   }
 }
 
 void renderWaitingFooter() {
-  tft.fillRect(15, 131, 98, 28, COL_BG);
+  if (alarmBannerActive) return;
+  tft.fillRect(15, 128, 98, 30, COL_BG);
   tft.setTextSize(2);
   tft.setTextColor(COL_IVORY);
-  tft.setCursor(32, 131);
+  tft.setCursor(32, 129);
   tft.print("--:--");
   tft.setTextSize(1);
   tft.setTextColor(COL_GOLD);
-  tft.setCursor(94, 137);
+  tft.setCursor(94, 134);
   tft.print("WIB");
   tft.setTextColor(COL_MUTED);
-  tft.setCursor(31, 151);
+  tft.setCursor(31, 149);
   tft.print("WAITING FOR NTP");
 }
 
 void restoreMainDisplay() {
   serviceScreenActive = false;
+  alarmBannerActive = false;
   drawStaticScene();
   presentStaticScene();
   drawNetworkStatus();
+  drawAudioMeterBar(0, COL_MUTED, "S:--");
   handsDrawn = false;
 
   struct tm timeinfo;
@@ -523,7 +624,7 @@ void restoreMainDisplay() {
 }
 
 // ============================================================
-// SERVICE DISPLAY (called only at state transitions, not per chunk)
+// SERVICE DISPLAY (OTA)
 // ============================================================
 void drawServiceScreen(const char* title, const char* subtitle, int percent, bool success = false) {
   serviceScreenActive = true;
@@ -575,19 +676,9 @@ void connectWiFi() {
   WiFi.setSleep(false);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
 
-  Serial.print("Connecting to Wi-Fi");
   const unsigned long started = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - started < 15000) {
     delay(250);
-    Serial.print('.');
-  }
-  Serial.println();
-
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("Wi-Fi connected. IP: ");
-    Serial.println(WiFi.localIP());
-  } else {
-    Serial.println("Wi-Fi not available. The device will retry automatically.");
   }
 }
 
@@ -606,9 +697,6 @@ void syncNTPTime() {
 
   if (getLocalTime(&timeinfo, 250) && timeinfo.tm_year >= (2024 - 1900)) {
     timeSynced = true;
-    Serial.println("Time synchronized (WIB).");
-  } else {
-    Serial.println("NTP synchronization pending; will retry later.");
   }
 }
 
@@ -622,9 +710,7 @@ bool requireOtaAuth() {
 }
 
 void resetOtaState() {
-  if (Update.isRunning()) {
-    Update.abort();
-  }
+  if (Update.isRunning()) Update.abort();
   otaUploadStarted = false;
   otaUploadFinished = false;
   otaUploadFailed = false;
@@ -672,45 +758,37 @@ void setupWebConsole() {
       filename.toLowerCase();
       if (!filename.endsWith(".bin")) {
         otaUploadFailed = true;
-        Serial.println("OTA rejected: file extension is not .bin");
         drawServiceScreen("INVALID FILE", "Select a .bin firmware file", 0, false);
         return;
       }
 
       const size_t updateSize = (upload.totalSize > 0) ? upload.totalSize : UPDATE_SIZE_UNKNOWN;
-      Serial.printf("OTA start: %s (%u bytes)\n", upload.filename.c_str(), (unsigned)upload.totalSize);
       drawServiceScreen("UPLOADING OTA", "Writing to flash partition...", -1, false);
 
       if (Update.begin(updateSize, U_FLASH)) {
         otaUploadStarted = true;
       } else {
         otaUploadFailed = true;
-        Update.printError(Serial);
         drawServiceScreen("BEGIN FAILED", "Partition open error", 0, false);
       }
     }
     else if (upload.status == UPLOAD_FILE_WRITE) {
       if (!otaAuthPassed || !otaUploadStarted || otaUploadFailed) return;
-
       const size_t written = Update.write(upload.buf, upload.currentSize);
       if (written != upload.currentSize) {
         otaUploadFailed = true;
-        Update.printError(Serial);
         Update.abort();
         drawServiceScreen("WRITE FAILED", "Flash write error", 0, false);
       }
     }
     else if (upload.status == UPLOAD_FILE_END) {
       if (!otaAuthPassed) return;
-
       if (otaUploadStarted && !otaUploadFailed && Update.end(true)) {
         otaUploadFinished = true;
-        Serial.printf("OTA success: %u bytes\n", (unsigned)upload.totalSize);
         drawServiceScreen("VERIFYING", "Firmware image valid", 100, true);
       } else {
         otaUploadFailed = true;
         otaUploadFinished = false;
-        Update.printError(Serial);
         if (Update.isRunning()) Update.abort();
         drawServiceScreen("VERIFY FAILED", "Invalid or incomplete .bin", 0, false);
       }
@@ -720,13 +798,11 @@ void setupWebConsole() {
       otaUploadFinished = false;
       if (Update.isRunning()) Update.abort();
       otaUploadStarted = false;
-      Serial.println("OTA upload aborted.");
       drawServiceScreen("UPLOAD ABORTED", "No firmware installed", 0, false);
     }
   });
 
   server.begin();
-  Serial.println("MB.project device console started on port 80.");
 }
 
 // ============================================================
@@ -740,6 +816,7 @@ void setup() {
   tft.fillScreen(COL_BG);
   tft.setTextWrap(false);
 
+  setupAudioI2S();
   connectWiFi();
   setupWebConsole();
   if (WiFi.status() == WL_CONNECTED) syncNTPTime();
@@ -756,17 +833,22 @@ void loop() {
     return;
   }
 
+  const unsigned long now = millis();
+
+  if (alarmBannerActive && now >= alarmBannerUntilMs) {
+    alarmBannerActive = false;
+    tft.fillRect(0, 128, SCREEN_W, SCREEN_H - 128, COL_BG);
+    prevHour24 = -1;
+    prevMin = -1;
+    prevDay = -1;
+  }
+
   const bool wifiConnected = (WiFi.status() == WL_CONNECTED);
   if (wifiConnected != lastWifiConnected) {
     lastWifiConnected = wifiConnected;
     drawNetworkStatus();
-    if (wifiConnected) {
-      Serial.print("Wi-Fi reconnected. IP: ");
-      Serial.println(WiFi.localIP());
-    }
   }
 
-  const unsigned long now = millis();
   if (wifiConnected && !timeSynced && now - lastNtpAttemptMs > 60000UL) {
     syncNTPTime();
   }
@@ -783,6 +865,12 @@ void loop() {
       if (secondChanged || minuteChanged || hourChanged || !handsDrawn) {
         renderHands(timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
         renderFooter(timeinfo, false);
+
+        if (minuteChanged && prevMin != -1 && timeinfo.tm_sec == 0) {
+          playMinuteAlarmAndShow(timeinfo.tm_hour, timeinfo.tm_min);
+        } else if (secondChanged) {
+          playSecondTickAndShow(timeinfo.tm_sec);
+        }
 
         prevHour24 = timeinfo.tm_hour;
         prevMin = timeinfo.tm_min;
