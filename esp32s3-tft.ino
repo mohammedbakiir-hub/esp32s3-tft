@@ -8,12 +8,6 @@
 #include <math.h>
 #include "driver/i2s.h"
 
-// ============================================================
-// MB.project | PERSONAL DEVICE CORE
-// ESP32-S3 + ST7735 + MAX98357A | Wi-Fi | OTA | Time | Audio UI
-// ============================================================
-
-// ------------------------- USER CONFIG ------------------------
 const char* DEVICE_NAME = "MB.project";
 
 const char* WIFI_SSID = "Qwerty1";
