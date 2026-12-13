@@ -6,7 +6,6 @@
 #include <Update.h>
 #include <time.h>
 #include <math.h>
-#include <I2S.h>
 
 // ============================================================
 // MB.project | PERSONAL DEVICE CORE
@@ -34,11 +33,11 @@ const int DAYLIGHT_OFFSET_SEC = 0;
 #define TFT_MOSI  11
 #define TFT_SCLK  12
 
-// --------------------------- AUDIO PINS (I2S) ----------------
-#define I2S_LRC   4
-#define I2S_BCLK  5
-#define I2S_DIN   6
-constexpr int SAMPLE_RATE = 16000;
+// --------------------------- AUDIO PINS (LEDC) ----------------
+#define AUDIO_LRC   4
+#define AUDIO_BCLK  5
+#define AUDIO_DIN   6
+constexpr uint8_t AUDIO_RES_BITS = 8;
 
 Adafruit_ST7735 tft(TFT_CS, TFT_DC, TFT_MOSI, TFT_SCLK, TFT_RST);
 WebServer server(80);
@@ -319,40 +318,29 @@ const char* consoleHtml = R"rawliteral(
 )rawliteral";
 
 // ============================================================
-// I2S AUDIO MODULE (MAX98357A)
+// AUDIO MODULE (MAX98357A via LEDC)
 // ============================================================
-void setupAudioI2S() {
-  I2S.setPins(I2S_BCLK, I2S_LRC, I2S_DIN, -1, -1);
-  if (I2S.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO)) {
-    audioReady = true;
-    Serial.println("I2S audio initialized.");
+void setupAudioOut() {
+  pinMode(AUDIO_LRC, OUTPUT);
+  pinMode(AUDIO_BCLK, OUTPUT);
+  digitalWrite(AUDIO_LRC, LOW);
+  digitalWrite(AUDIO_BCLK, LOW);
+
+  audioReady = ledcAttach(AUDIO_DIN, 1000, AUDIO_RES_BITS);
+  if (audioReady) {
+    ledcWrite(AUDIO_DIN, 0);
+    Serial.println("Audio LEDC output ready.");
   } else {
-    audioReady = false;
-    Serial.println("I2S audio init failed.");
+    Serial.println("Audio LEDC attach failed.");
   }
 }
 
-void writeToneSamples(int freqHz, int durationMs, float amplitude) {
-  if (!audioReady) return;
-
-  const int totalSamples = (SAMPLE_RATE * durationMs) / 1000;
-  constexpr int chunkSize = 128;
-  int16_t buf[chunkSize];
-  float phase = 0.0f;
-  const float step = (2.0f * PI * freqHz) / SAMPLE_RATE;
-
-  int sent = 0;
-  while (sent < totalSamples) {
-    const int n = min(chunkSize, totalSamples - sent);
-    for (int i = 0; i < n; ++i) {
-      const float env = sinf(PI * (float)(sent + i) / (float)max(1, totalSamples));
-      buf[i] = (int16_t)(sinf(phase) * amplitude * env);
-      phase += step;
-      if (phase >= 2.0f * PI) phase -= 2.0f * PI;
-    }
-    I2S.write((const uint8_t*)buf, n * sizeof(int16_t));
-    sent += n;
-  }
+void playTonePulse(int freqHz, int durationMs, uint8_t dutyVal) {
+  if (!audioReady || freqHz <= 0 || durationMs <= 0) return;
+  ledcWriteTone(AUDIO_DIN, freqHz);
+  ledcWrite(AUDIO_DIN, dutyVal);
+  delay(durationMs);
+  ledcWrite(AUDIO_DIN, 0);
 }
 
 void drawAudioMeterBar(int levelPct, uint16_t barColor, const char* rightLabel) {
@@ -376,7 +364,7 @@ void playSecondTickAndShow(int secVal) {
   char secTag[8];
   snprintf(secTag, sizeof(secTag), "S:%02d", secVal);
   drawAudioMeterBar(35, COL_GREEN, secTag);
-  writeToneSamples(1200, 22, 2200.0f);
+  playTonePulse(1200, 22, 60);
   drawAudioMeterBar(0, COL_MUTED, secTag);
 }
 
@@ -398,7 +386,7 @@ void playMinuteAlarmAndShow(int hour24, int minuteVal) {
   for (int i = 0; i < 3; ++i) {
     server.handleClient();
     drawAudioMeterBar(95, COL_CORAL, "ALRM");
-    writeToneSamples(freqs[i], 110, 6500.0f);
+    playTonePulse(freqs[i], 110, 140);
     drawAudioMeterBar(20, COL_CORAL, "ALRM");
     delay(45);
   }
@@ -802,7 +790,7 @@ void setup() {
   tft.fillScreen(COL_BG);
   tft.setTextWrap(false);
 
-  setupAudioI2S();
+  setupAudioOut();
   connectWiFi();
   setupWebConsole();
   if (WiFi.status() == WL_CONNECTED) syncNTPTime();
