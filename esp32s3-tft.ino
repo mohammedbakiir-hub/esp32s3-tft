@@ -6,8 +6,14 @@
 #include <Update.h>
 #include <time.h>
 #include <math.h>
-#include "driver/i2s.h"
+#include <I2S.h>
 
+// ============================================================
+// MB.project | PERSONAL DEVICE CORE
+// ESP32-S3 + ST7735 + MAX98357A | Wi-Fi | OTA | Time | Audio UI
+// ============================================================
+
+// ------------------------- USER CONFIG ------------------------
 const char* DEVICE_NAME = "MB.project";
 
 const char* WIFI_SSID = "Qwerty1";
@@ -32,7 +38,6 @@ const int DAYLIGHT_OFFSET_SEC = 0;
 #define I2S_LRC   4
 #define I2S_BCLK  5
 #define I2S_DIN   6
-#define I2S_PORT  I2S_NUM_0
 constexpr int SAMPLE_RATE = 16000;
 
 Adafruit_ST7735 tft(TFT_CS, TFT_DC, TFT_MOSI, TFT_SCLK, TFT_RST);
@@ -86,6 +91,7 @@ bool otaUploadStarted = false;
 bool otaUploadFinished = false;
 bool otaUploadFailed = false;
 bool serviceScreenActive = false;
+bool audioReady = false;
 
 // Audio & UI state
 bool alarmBannerActive = false;
@@ -316,30 +322,19 @@ const char* consoleHtml = R"rawliteral(
 // I2S AUDIO MODULE (MAX98357A)
 // ============================================================
 void setupAudioI2S() {
-  i2s_config_t cfg = {};
-  cfg.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX);
-  cfg.sample_rate = SAMPLE_RATE;
-  cfg.bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT;
-  cfg.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT;
-  cfg.communication_format = I2S_COMM_FORMAT_STAND_I2S;
-  cfg.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
-  cfg.dma_buf_count = 6;
-  cfg.dma_buf_len = 256;
-  cfg.use_apll = false;
-  cfg.tx_desc_auto_clear = true;
-
-  i2s_pin_config_t pins = {};
-  pins.bck_io_num = I2S_BCLK;
-  pins.ws_io_num = I2S_LRC;
-  pins.data_out_io_num = I2S_DIN;
-  pins.data_in_io_num = I2S_PIN_NO_CHANGE;
-
-  i2s_driver_install(I2S_PORT, &cfg, 0, nullptr);
-  i2s_set_pin(I2S_PORT, &pins);
-  i2s_zero_dma_buffer(I2S_PORT);
+  I2S.setPins(I2S_BCLK, I2S_LRC, I2S_DIN, -1, -1);
+  if (I2S.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO)) {
+    audioReady = true;
+    Serial.println("I2S audio initialized.");
+  } else {
+    audioReady = false;
+    Serial.println("I2S audio init failed.");
+  }
 }
 
 void writeToneSamples(int freqHz, int durationMs, float amplitude) {
+  if (!audioReady) return;
+
   const int totalSamples = (SAMPLE_RATE * durationMs) / 1000;
   constexpr int chunkSize = 128;
   int16_t buf[chunkSize];
@@ -355,8 +350,7 @@ void writeToneSamples(int freqHz, int durationMs, float amplitude) {
       phase += step;
       if (phase >= 2.0f * PI) phase -= 2.0f * PI;
     }
-    size_t written = 0;
-    i2s_write(I2S_PORT, buf, n * sizeof(int16_t), &written, portMAX_DELAY);
+    I2S.write((const uint8_t*)buf, n * sizeof(int16_t));
     sent += n;
   }
 }
@@ -383,7 +377,6 @@ void playSecondTickAndShow(int secVal) {
   snprintf(secTag, sizeof(secTag), "S:%02d", secVal);
   drawAudioMeterBar(35, COL_GREEN, secTag);
   writeToneSamples(1200, 22, 2200.0f);
-  i2s_zero_dma_buffer(I2S_PORT);
   drawAudioMeterBar(0, COL_MUTED, secTag);
 }
 
@@ -406,7 +399,6 @@ void playMinuteAlarmAndShow(int hour24, int minuteVal) {
     server.handleClient();
     drawAudioMeterBar(95, COL_CORAL, "ALRM");
     writeToneSamples(freqs[i], 110, 6500.0f);
-    i2s_zero_dma_buffer(I2S_PORT);
     drawAudioMeterBar(20, COL_CORAL, "ALRM");
     delay(45);
   }
